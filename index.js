@@ -714,6 +714,16 @@ app.post("/webhook", async (req, res) => {
       } catch (err) {
         console.error("❌ Voice note transcription failed:", err.message);
       }
+    } else if (message.type === "button" && (message.button?.text || message.button?.payload)) {
+      // Quick-reply tap on a template message
+      msgBody = (message.button.text || message.button.payload).trim();
+    } else if (message.type === "interactive") {
+      const ir = message.interactive;
+      const picked = ir?.button_reply || ir?.list_reply;
+      if (picked?.title || picked?.id) msgBody = (picked.title || picked.id).trim();
+    } else if (message[message.type]?.caption) {
+      // image / video / document with a caption
+      msgBody = String(message[message.type].caption).trim();
     }
 
     if (from === "919025489889" && msgBody.toLowerCase() === "report") {
@@ -2160,7 +2170,7 @@ async function sendDynamicMessage(to, param1) {
         to,
         type: "template",
         template: {
-          name: "text_msg2", // default pre-approved template name
+          name: "text_msg_2", // default pre-approved template name
           language: { code: "en" },
           // ✅ Optional: pass dynamic parameters if your template supports them
           components: [
@@ -2243,7 +2253,7 @@ async function sendfixedtemplate2 (to) {
         to,
         type: "template",
         template: {
-          name: "welcome_beta", // default pre-approved template name
+          name: "text_msg_2", // default pre-approved template name
           language: { code: "en" },
           // ✅ Optional: pass dynamic parameters if your template supports them
           components: [
@@ -4105,13 +4115,13 @@ app.post("/leadfrom/chatbot", async (req, res) => {
 });
 
 // Runs every day at 9:00 AM
-cron.schedule("0 11 * * *", async () => {
-  console.log("Running fee reminder job at 9 AM");
-  await sendFeeReminders();
-  await counsellorFeesReminder();
-},{
-    timezone: "Asia/Kolkata", // 👈 add this line to fix time zone to IST
-  });
+// cron.schedule("0 11 * * *", async () => {
+//   console.log("Running fee reminder job at 9 AM");
+//   await sendFeeReminders();
+//   await counsellorFeesReminder();
+// },{
+//     timezone: "Asia/Kolkata", // 👈 add this line to fix time zone to IST
+//   });
 
 // Runs every day at 9:00 AM IST — intern schedule reminder (2 days ahead)
 function getIstDayUtcRange(daysAhead = 0) {
