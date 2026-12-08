@@ -3444,18 +3444,80 @@ app.post("/leadmsg/crm", async (req, res) => {
 });
 
 
+// Default template for the Bulk WhatsApp "Default message" option. It must be an
+// APPROVED template on the BetaSpace WABA whose body has a single {{1}} that
+// carries the free-text campaign message ("Good day, {{1}} Regards, Betaspace…").
+const BULK_DEFAULT_TEMPLATE = process.env.BULK_DEFAULT_TEMPLATE || "text_msg_2";
+const BULK_DEFAULT_TEMPLATE_LANG = process.env.BULK_DEFAULT_TEMPLATE_LANG || "en";
+
+// Replaces the {{name}} placeholder with the contact's name (empty name → "there").
+function fillContactName(text, userName) {
+  const name = userName && userName !== "Unknown" ? userName : "there";
+  return String(text || "").replace(/\{\{\s*name\s*\}\}/gi, name);
+}
+
+// Sends one bulk-campaign template message. Throws an Error whose message is
+// Meta's own reason so the caller can report why a send failed.
+async function sendBulkCampaignTemplate(to, templateName, languageCode, bodyParams) {
+  const components = bodyParams.length
+    ? [{ type: "body", parameters: bodyParams.map(text => ({ type: "text", text })) }]
+    : [];
+  try {
+    const response = await axios.post(
+      `https://graph.facebook.com/v24.0/${PHONE_NUMBER_ID}/messages`,
+      {
+        messaging_product: "whatsapp",
+        to,
+        type: "template",
+        template: {
+          name: templateName,
+          language: { code: languageCode },
+          ...(components.length ? { components } : {}),
+        },
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${ACCESS_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        timeout: 20000,
+      }
+    );
+    return response.data;
+  } catch (error) {
+    const metaErr = error.response?.data?.error;
+    const reason = metaErr?.error_data?.details || metaErr?.message || error.message;
+    console.error(`❌ Bulk campaign send to ${to} failed:`, error.response?.data || error.message);
+    throw new Error(reason);
+  }
+}
+
 // Bulk WhatsApp campaign to brand-new (non-lead) contacts uploaded from Excel.
 // Numbers that already belong to an existing Chat/lead are skipped entirely —
 // this route only targets genuinely unknown numbers, staged in TempLead until
 // they reply (see the /webhook find-or-create block, which promotes them to Chat).
+// Optional body fields templateName / templateLanguage / bodyParams send an
+// approved template picked in the UI; otherwise BULK_DEFAULT_TEMPLATE is used
+// with the free-text message as its {{1}}. "{{name}}" is replaced per contact.
 app.post("/leadmsg/bulk-temp", async (req, res) => {
   try {
-    const { contacts, message, campaignName } = req.body;
+    const { contacts, message, campaignName, templateName, templateLanguage, bodyParams } = req.body;
     const cleanMessage = normalizeWhatsappMessage(message);
     const cleanCampaignName = typeof campaignName === "string" ? campaignName.trim() : "";
+    const useCustomTemplate = typeof templateName === "string" && templateName.trim() !== "";
+    const tplName = useCustomTemplate ? templateName.trim() : BULK_DEFAULT_TEMPLATE;
+    const tplLang = useCustomTemplate
+      ? (typeof templateLanguage === "string" && templateLanguage.trim()) || "en"
+      : BULK_DEFAULT_TEMPLATE_LANG;
+    const tplParams = useCustomTemplate && Array.isArray(bodyParams)
+      ? bodyParams.map(p => normalizeWhatsappMessage(String(p ?? "")))
+      : [];
 
     if (!Array.isArray(contacts) || !contacts.length || !cleanMessage || !cleanCampaignName) {
       return res.status(400).json({ error: "contacts, message and campaignName are required" });
+    }
+    if (useCustomTemplate && tplParams.some(p => !p)) {
+      return res.status(400).json({ error: "Every template variable needs a value" });
     }
 
     const normalized = [];
@@ -3483,29 +3545,41 @@ app.post("/leadmsg/bulk-temp", async (req, res) => {
 
     let success = 0;
     let failed = 0;
+    const failures = []; // [{ userNumber, error }] — capped, for the UI summary
 
     for (let i = 0; i < targets.length; i += BATCH_SIZE) {
       const batch = targets.slice(i, i + BATCH_SIZE);
 
       await Promise.allSettled(
-        batch.map(contact =>
-          Sendbulkmessage(contact.userNumber, cleanMessage)
-            .then(async () => {
-              success++;
-              await TempLead.findOneAndUpdate(
-                { userNumber: contact.userNumber },
-                {
-                  userName: contact.userName,
-                  campaignName: cleanCampaignName,
-                  message: cleanMessage,
-                  sentAt: new Date(),
-                  status: "sent"
-                },
-                { upsert: true, new: true }
-              );
-            })
-            .catch(() => { failed++; })
-        )
+        batch.map(async contact => {
+          const contactMessage = fillContactName(cleanMessage, contact.userName);
+          const params = useCustomTemplate
+            ? tplParams.map(p => fillContactName(p, contact.userName))
+            : [contactMessage];
+          try {
+            await sendBulkCampaignTemplate(contact.userNumber, tplName, tplLang, params);
+          } catch (err) {
+            failed++;
+            if (failures.length < 50) failures.push({ userNumber: contact.userNumber, error: err.message });
+            return;
+          }
+          success++;
+          try {
+            await TempLead.findOneAndUpdate(
+              { userNumber: contact.userNumber },
+              {
+                userName: contact.userName,
+                campaignName: cleanCampaignName,
+                message: contactMessage,
+                sentAt: new Date(),
+                status: "sent"
+              },
+              { upsert: true, new: true }
+            );
+          } catch (dbErr) {
+            console.error(`⚠️ TempLead save failed for ${contact.userNumber}:`, dbErr.message);
+          }
+        })
       );
 
       if (i + BATCH_SIZE < targets.length) {
@@ -3515,10 +3589,12 @@ app.post("/leadmsg/bulk-temp", async (req, res) => {
 
     res.json({
       message: "Bulk campaign sent",
+      template: tplName,
       total: normalized.length,
       success,
       failed,
-      skippedExisting
+      skippedExisting,
+      failures
     });
 
   } catch (err) {
