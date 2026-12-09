@@ -833,7 +833,13 @@ if (msg?.referral) {
       userChat = new Chat({
         userNumber: from,
         userName: (tempLead?.userName && tempLead.userName !== "Unknown") ? tempLead.userName : (userName || "Unknown"),
-        conversations: [],
+        // A promoted bulk-campaign prospect keeps the campaign message it was sent
+        // as the first entry, so it shows up in the CRM chat history.
+        conversations: (tempLead && tempLead.message) ? [{
+          userMsg: bulkCampaignLabel(tempLead.campaignName),
+          botReply: tempLead.message,
+          timestamp: tempLead.sentAt || new Date()
+        }] : [],
         courseSelected: null,
         lastInteracted: new Date(),
         leadfrom: tempLead ? "BulkMessage" : (leadFromAds ? "metaads" : "Whatsapp"),
@@ -3492,10 +3498,14 @@ async function sendBulkCampaignTemplate(to, templateName, languageCode, bodyPara
   }
 }
 
-// Bulk WhatsApp campaign to brand-new (non-lead) contacts uploaded from Excel.
-// Numbers that already belong to an existing Chat/lead are skipped entirely —
-// this route only targets genuinely unknown numbers, staged in TempLead until
-// they reply (see the /webhook find-or-create block, which promotes them to Chat).
+// Label shown on the CRM chat bubble for a bulk-campaign message.
+const bulkCampaignLabel = (campaignName) => `📢 Bulk campaign "${campaignName}" sent`;
+
+// Bulk WhatsApp campaign to every contact uploaded from Excel.
+// Numbers that already belong to a Chat/lead are messaged too: the sent message is
+// added to that lead's conversation + campaignHistory. Unknown numbers are staged
+// in TempLead until they reply (see the /webhook find-or-create block, which
+// promotes them to Chat and carries the campaign message into the conversation).
 // Optional body fields templateName / templateLanguage / bodyParams send an
 // approved template picked in the UI; otherwise BULK_DEFAULT_TEMPLATE is used
 // with the free-text message as its {{1}}. "{{name}}" is replaced per contact.
@@ -3529,16 +3539,21 @@ app.post("/leadmsg/bulk-temp", async (req, res) => {
       normalized.push({ userNumber: fullNumber, userName: (c?.userName || "").trim() || "Unknown" });
     }
 
-    let skippedExisting = 0;
-    const targets = [];
-    for (const contact of normalized) {
-      const existing = await Chat.findOne({ userNumber: contact.userNumber }, { _id: 1 });
-      if (existing) {
-        skippedExisting++;
-      } else {
-        targets.push(contact);
+    // Existing leads are no longer skipped — remember which contacts already have
+    // a Chat so the sent message can be logged in their conversation.
+    const existingChats = await Chat.find(
+      { userNumber: { $in: normalized.map(c => c.userNumber) } },
+      { _id: 1, userNumber: 1, userName: 1 }
+    );
+    const existingByNumber = new Map(existingChats.map(c => [c.userNumber, c]));
+    const targets = normalized.map(contact => {
+      const existing = existingByNumber.get(contact.userNumber);
+      if (existing && contact.userName === "Unknown" && existing.userName) {
+        return { ...contact, userName: existing.userName, chatId: existing._id };
       }
-    }
+      return { ...contact, chatId: existing?._id || null };
+    });
+    const existingLeads = targets.filter(t => t.chatId).length;
 
     const BATCH_SIZE = 5;
     const DELAY_MS = 1500;
@@ -3546,6 +3561,7 @@ app.post("/leadmsg/bulk-temp", async (req, res) => {
     let success = 0;
     let failed = 0;
     const failures = []; // [{ userNumber, error }] — capped, for the UI summary
+    const sentMessages = []; // [{ userNumber, userName, message, existingLead, sentAt }]
 
     for (let i = 0; i < targets.length; i += BATCH_SIZE) {
       const batch = targets.slice(i, i + BATCH_SIZE);
@@ -3564,6 +3580,44 @@ app.post("/leadmsg/bulk-temp", async (req, res) => {
             return;
           }
           success++;
+          const sentAt = new Date();
+          sentMessages.push({
+            userNumber: contact.userNumber,
+            userName: contact.userName,
+            message: contactMessage,
+            existingLead: !!contact.chatId,
+            sentAt
+          });
+
+          if (contact.chatId) {
+            // Existing lead: show the sent message in its CRM conversation and
+            // track it as a campaign (so a reply is detected like /leadmsg/crm).
+            const conversation = { userMsg: bulkCampaignLabel(cleanCampaignName), botReply: contactMessage, timestamp: sentAt };
+            try {
+              await Chat.updateOne(
+                { _id: contact.chatId },
+                {
+                  $push: {
+                    conversations: conversation,
+                    campaignHistory: { campaignName: cleanCampaignName, message: contactMessage, sentAt }
+                  }
+                }
+              );
+              broadcast({
+                type: "new_message",
+                userNumber: contact.userNumber,
+                conversation: {
+                  userMsg: conversation.userMsg,
+                  botReply: conversation.botReply,
+                  time: sentAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                }
+              });
+            } catch (dbErr) {
+              console.error(`⚠️ Bulk campaign log failed for lead ${contact.userNumber}:`, dbErr.message);
+            }
+            return;
+          }
+
           try {
             await TempLead.findOneAndUpdate(
               { userNumber: contact.userNumber },
@@ -3593,8 +3647,10 @@ app.post("/leadmsg/bulk-temp", async (req, res) => {
       total: normalized.length,
       success,
       failed,
-      skippedExisting,
-      failures
+      skippedExisting: 0, // kept for older clients — existing leads are no longer skipped
+      existingLeads,
+      failures,
+      sentMessages
     });
 
   } catch (err) {
